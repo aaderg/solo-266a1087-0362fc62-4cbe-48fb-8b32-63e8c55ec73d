@@ -1,0 +1,2 @@
+# 本服务只使用 Python 3.11 标准库（http.server / struct / hashlib / ...）。
+# 无需 pip 安装任何第三方依赖；Dockerfile 直接基于 python:3.11-slim。

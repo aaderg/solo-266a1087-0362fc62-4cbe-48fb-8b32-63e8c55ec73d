@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>调度录音归档台 · Ogg Opus 边录边传</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f766e'/%3E%3Cpath d='M6 16h2l2-7 3 14 3-10 2 5 2-2h6' stroke='white' stroke-width='2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="30" height="30">
+          <rect width="32" height="32" rx="7" fill="#0f766e"/>
+          <path d="M5 16h2.2l2-7 3 14 3-10 2 5 2-2H27" stroke="#fff" stroke-width="2" fill="none"
+                stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <div>
+        <h1>调度录音归档台</h1>
+        <p class="subtitle">对讲终端 Ogg Opus · 边录边传 · 校验到哪就可听可下到哪</p>
+      </div>
+    </div>
+    <div class="top-status">
+      <span id="health-dot" class="dot dot-unknown" title="服务状态"></span>
+      <span id="health-text" class="health-text">连接中…</span>
+      <span class="top-sep"></span>
+      <span id="store-stats" class="store-stats"></span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ===================== left column ===================== -->
+    <aside class="col-left">
+      <section class="card">
+        <h2 class="card-title">新建通话归档</h2>
+        <label class="field">
+          <span>通话标题（可选）</span>
+          <input id="new-title" type="text" maxlength="120" placeholder="例如：3 号调度台 · 09:00 早班" />
+        </label>
+        <label class="field">
+          <span>通话编号（可选，留空自动生成）</span>
+          <input id="new-cid" type="text" maxlength="64" placeholder="字母/数字/-/_，最多 64 位" />
+        </label>
+        <button id="btn-create" class="btn btn-primary btn-block">创建通话并开始接收</button>
+        <p class="hint">创建后得到通话 ID，终端向 <code>/api/calls/&lt;id&gt;/stream</code> 持续推送 Ogg Opus 流。</p>
+      </section>
+
+      <section class="card">
+        <div class="card-row">
+          <h2 class="card-title">通话列表</h2>
+          <button id="btn-refresh-list" class="btn btn-ghost btn-sm" title="刷新">刷新</button>
+        </div>
+        <div id="call-list" class="call-list">
+          <div class="empty-mini">暂无通话</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- ===================== right column ===================== -->
+    <section class="col-right">
+      <div id="detail-empty" class="card empty-state">
+        <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
+          <rect x="6" y="14" width="52" height="36" rx="8" fill="#e2e8f0"/>
+          <path d="M14 32h4l3-9 4 18 4-12 3 6 3-3h15" stroke="#0f766e" stroke-width="2.5"
+                fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <h2>选择或新建一通通话</h2>
+        <p>上传进行中即可看到<strong>已校验部分</strong>的时长（48 kHz、扣除 OpusHead pre-skip），
+           并可从头播放或下载该部分；下载文件是可直接播放的 Ogg Opus，结尾止于下载开始时最后一个完整包。</p>
+      </div>
+
+      <div id="detail" class="detail hidden">
+        <!-- title / status -->
+        <section class="card detail-head">
+          <div class="detail-title-wrap">
+            <div class="detail-title-line">
+              <h2 id="d-title">—</h2>
+              <span id="d-status" class="badge">—</span>
+            </div>
+            <div class="detail-meta">
+              <span>ID：<code id="d-id"></code></span>
+              <span>创建：<span id="d-created"></span></span>
+              <span id="d-finished-wrap" class="hidden">收尾：<span id="d-finished"></span></span>
+            </div>
+          </div>
+          <div class="detail-actions">
+            <a id="btn-download" class="btn btn-primary" href="#" download>
+              ⬇ 下载已校验部分 <span class="btn-sub" id="dl-duration"></span>
+            </a>
+            <a id="btn-raw" class="btn btn-outline" href="#" download>下载原始字节（含坏页）</a>
+          </div>
+        </section>
+
+        <!-- abort / rejection banner -->
+        <div id="reason-banner" class="banner hidden" role="alert">
+          <div class="banner-icon" id="reason-icon">⚠</div>
+          <div class="banner-body">
+            <div class="banner-title" id="reason-title"></div>
+            <div class="banner-msg" id="reason-msg"></div>
+            <div class="banner-facts" id="reason-facts"></div>
+          </div>
+        </div>
+
+        <!-- metrics -->
+        <section class="card metrics-card">
+          <div class="metric metric-main">
+            <div class="metric-label">已校验时长（48 kHz · 扣 pre-skip）</div>
+            <div class="metric-value" id="m-duration">00:00.0</div>
+            <div class="metric-sub" id="m-duration-pcm">PCM 位置 0 采样</div>
+          </div>
+          <div class="metric-grid">
+            <div class="metric">
+              <div class="metric-label">校验页 / 总页</div>
+              <div class="metric-value-sm" id="m-pages">0</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">已收字节</div>
+              <div class="metric-value-sm" id="m-bytes">0 B</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">校验切点偏移</div>
+              <div class="metric-value-sm" id="m-offset">0 B</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">pre-skip</div>
+              <div class="metric-value-sm" id="m-preskip">—</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">OpusHead / OpusTags</div>
+              <div class="metric-value-sm" id="m-headers">—</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">存档大小</div>
+              <div class="metric-value-sm" id="m-archive">—</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- player -->
+        <section class="card player-card">
+          <div class="card-row">
+            <h2 class="card-title">试听已校验部分</h2>
+            <button id="btn-load-player" class="btn btn-outline btn-sm">载入最新校验段并播放</button>
+          </div>
+          <audio id="player" controls preload="none" playsinline></audio>
+          <p class="hint" id="player-note">播放器加载的是点击时刻的<strong>固定快照</strong>：前缀页与上传字节逐字节一致，末尾由服务端补一个带正确 CRC 的 EOS 结束页。上传继续不影响已加载的播放与在途下载。</p>
+        </section>
+
+        <!-- upload / simulation -->
+        <section class="card upload-card" id="upload-card">
+          <h2 class="card-title">向该通话推送 Ogg Opus</h2>
+          <div class="upload-row">
+            <input type="file" id="upload-file" accept=".ogg,.opus,audio/ogg,application/ogg" />
+            <button id="btn-upload-once" class="btn btn-primary">单次分块上传（整文件流）</button>
+          </div>
+          <div class="progress-track hidden" id="progress-track">
+            <div class="progress-bar" id="progress-bar"></div>
+          </div>
+          <div class="progress-label" id="progress-label"></div>
+
+          <div class="sim-row">
+            <span class="sim-label">边录边传模拟：</span>
+            <label class="mini-field">块大小
+              <select id="sim-chunk">
+                <option value="4096">4 KB</option>
+                <option value="16384" selected>16 KB</option>
+                <option value="65536">64 KB</option>
+                <option value="262144">256 KB</option>
+              </select>
+            </label>
+            <label class="mini-field">间隔
+              <select id="sim-interval">
+                <option value="0">无延迟</option>
+                <option value="0.2" selected>0.2 s</option>
+                <option value="0.5">0.5 s</option>
+                <option value="1">1 s</option>
+              </select>
+            </label>
+            <button id="btn-sim-start" class="btn btn-outline">开始分段推送</button>
+            <button id="btn-sim-stop" class="btn btn-warn" disabled>停止并归档</button>
+            <button id="btn-sim-drop" class="btn btn-danger" disabled>模拟断网</button>
+          </div>
+          <div class="sim-status" id="sim-status"></div>
+
+          <div class="upload-footer">
+            <button id="btn-abort" class="btn btn-danger-ghost">中止上传并把已校验内容归档</button>
+            <span class="hint">真实终端断网时连接中断，服务端会自动按中止处理并归档；也可用下方命令行工具注入坏页/断网。</span>
+          </div>
+        </section>
+
+        <!-- API docs -->
+        <section class="card docs-card">
+          <details>
+            <summary>终端接入 API 与 Docker Compose 说明</summary>
+            <div class="docs-body">
+              <p>服务仅依赖 Python 3.11 标准库，<code>docker compose up --build</code> 后在容器内同时监听
+                 <code>8000</code> 与 <code>8080</code>（宿主两个端口均已映射），数据持久化到
+                 <code>./data</code>。</p>
+<pre><code># 1. 创建通话
+curl -X POST http://localhost:8000/api/calls \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"3号调度台 早班"}'
+
+# 2. 一次持续推送整段 Ogg Opus（Content-Length 或 Transfer-Encoding: chunked 均可）
+curl -X POST --data-binary @call.ogg \
+  http://localhost:8000/api/calls/&lt;call_id&gt;/stream
+
+# 也可以按块追加，最后显式收尾
+curl -X POST --data-binary @chunk1.bin \
+  http://localhost:8000/api/calls/&lt;call_id&gt;/chunks
+curl -X POST http://localhost:8000/api/calls/&lt;call_id&gt;/complete
+
+# 查看已校验时长 / 状态
+curl http://localhost:8000/api/calls/&lt;call_id&gt;
+
+# 下载点击时刻的已校验快照 / 原始字节
+curl -OJ http://localhost:8000/api/calls/&lt;call_id&gt;/download
+curl -OJ http://localhost:8000/api/calls/&lt;call_id&gt;/raw</code></pre>
+              <p>坏页判定：CRC 校验和错、魔数 <code>OggS</code> 或版本号错、页序号跳号、流序列号不符。
+                 命中坏页即停止接收，坏页之前的已校验页原样存档并补 EOS 页；缺少 OpusHead/OpusTags 的整份拒收。
+                 强停重启后，重启前仍处于上传中的通话自动按 <code>process_restart</code> 中止并恢复归档。</p>
+              <p>命令行模拟/故障注入：<code>python3 scripts/simulate_push.py --file call.ogg --fault crc</code>
+                 （支持 <code>crc/magic/version/seq/serial/disconnect</code> 与 <code>--http-chunked</code>）。</p>
+            </div>
+          </details>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>录音归档网页 · 流式校验 / 恒定内存 / 崩溃可恢复</span>
+    <span class="footer-right">Ogg Opus · RFC 3533 / RFC 7845</span>
+  </footer>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

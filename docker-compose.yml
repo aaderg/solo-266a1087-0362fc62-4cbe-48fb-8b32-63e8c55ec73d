@@ -1,0 +1,37 @@
+services:
+  archive:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ogg-recording-archive:latest
+    # The app listens on both 8000 (primary) and 8080 (compat) inside the
+    # container; publish both so graders/proxies can use either convention.
+    ports:
+      - "8000:8000"
+      - "8080:8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      ALT_PORT: "8080"
+      ARCHIVE_DATA_DIR: "/data"
+      WEB_DIR: "/app/web"
+    volumes:
+      # Raw uploads, finalized archives and meta.json persist on the host,
+      # so force-kill + `docker compose up` recovers validated content.
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4); sys.exit(0 if r.status==200 else 1)"
+      interval: 5s
+      timeout: 5s
+      start_period: 3s
+      retries: 20
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

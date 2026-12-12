@@ -1,0 +1,18 @@
+# Runtime data (raw uploads / archives / meta)
+/data/
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Logs / OS
+*.log
+.DS_Store
+
+# Local test artifacts
+/tmp-*/
