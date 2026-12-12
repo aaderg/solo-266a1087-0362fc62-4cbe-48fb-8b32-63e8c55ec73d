@@ -83,8 +83,9 @@ python3 scripts/simulate_push.py --file test.ogg --fault crc   # crc/magic/versi
   支持 HTTP Range 拖动；上传继续不会改变已加载的播放内容。
 - **下载**：
   - “下载已校验部分”指向 `GET /api/calls/<id>/download`，在**请求开始那一刻**
-    捕获校验切点，返回 `[0, valid_offset)` 的原始页前缀 + 新合成 EOS 页；
-  - 已收尾通话则下载 `archive.ogg`（中止场景即前缀+EOS；正常完成即原始完整流）；
+    捕获校验切点，返回最后一个完整包之前的原始页前缀 + 该包所在页（去掉尾部残片）
+    + 新合成 EOS 页；
+  - 已收尾通话则下载 `archive.ogg`（中止场景即上述前缀+EOS；正常完成即原始完整流）；
   - “下载原始字节（含坏页）”返回 `raw.ogg`，与实际上传字节逐字节一致，供核对。
 - **推送面板**：选择本地 `.ogg/.opus` 后可“单次分块上传（整文件流，带进度）”，
   或用“边录边传模拟”按块大小/间隔分段推送，支持“停止并归档”“模拟断网”。
@@ -125,17 +126,24 @@ PCM 采样位置 = granule_position - pre_skip
 
 - granule 只取“该页上有完整包完成”的页（RFC 7845 §4：页 granule 即截至该页
   最后一个完整包的采样数；整页被一个未完成包占满时 granule 为 `-1`，不采用）。
-- 校验与切点以**完整 Ogg 页**为单位：`valid_offset` = 最后一个全部检查通过的页的结束偏移；
-  已校验部分只覆盖到最后一个完整包所在的干净页边界。真实 Opus muxer（ffmpeg/libopus/opusenc）
-  的页均在包边界结束。
+- 校验与切点以**完整包**为单位：`valid_offset` = 页内**最后一个完整包**的结束偏移。
+  若某页以一个跨页包的分片结尾（末个 lacing 值 255），只有该页内已完整的包计入；
+  该页会去掉尾部残片后重建（lacing 表与 CRC 重新计算），再接合成 EOS 页。
+  因此：
+  - 跨页包收齐之前，下载/试听内容不变；
+  - 收齐之后，切点落在该包所在页内最后一个完整包处，快照从此时开始能听到它；
+  - 最后一个完整包所在页之前的各页始终按原始字节原样保留。
+  真实 Opus muxer（ffmpeg/libopus/opusenc）的页通常在包边界结束，此时
+  “最后一个完整包”与“最后一个完整页”一致。
 
 ### 归档收尾
 
 - **正常完成**（读到流结束且已见到 EOS 页、两个头齐全）：`archive.ogg` 为 `raw.ogg` 的
   流式拷贝（字节一致，含原始 EOS 页），状态 `completed`。
 - **中止 / 坏页 / 断网 / 重启恢复**（头齐全）：
-  `archive.ogg = raw.ogg[0:valid_offset]`（已校验页**逐字节原样复制**）
-  `+ build_eos_page(serial, last_seq+1, checkpoint_granule)`
+  `archive.ogg = raw 中最后一个完整包之前的页（逐字节原样复制）`
+  `+ 最后一个完整包所在页（去掉尾部残片后重建）`
+  `+ build_eos_page(serial, 该页序号 + 1, checkpoint_granule)`
   （27 字节空 EOS 页，含正确 CRC；序号连续），状态 `aborted`，记录
   `abort_reason / abort_message / abort_offset / bad_page`。
 - 坏页之后以及未收全的残页字节仍保留在 `raw.ogg` 中，页面与 API 标出原因和偏移。
@@ -143,9 +151,10 @@ PCM 采样位置 = granule_position - pre_skip
 
 ### 快照与并发、内存
 
-- 在线试听/下载的“虚拟视图”长度 = `cut + 27`：前 `cut` 字节直接从 `raw.ogg` 按
-  64 KiB 缓冲流式读取，尾部返回新合成的 EOS 页；切点与 EOS 参数在**请求开始时**
-  快照到内存字典（快照本身只有几十字节元数据，最多保留 256 个）。
+- 在线试听/下载的“虚拟视图” = 原始前缀 + 重建后的切点页 + 新合成 EOS 页：前缀从
+  `raw.ogg` 按 64 KiB 缓冲流式读取，切点页与 EOS 页各不超过一页；切点、切点页字节
+  与 EOS 参数在**请求开始时**快照到内存字典（快照本身只有几十字节到一页元数据，
+  最多保留 256 个），之后的上传不会改变已捕获的视图。
 - 归档收尾只新增 `archive.ogg` 并原子更新 `meta.json`，**从不改写或删除 `raw.ogg`**；
   因此收尾瞬间在途的下载/播放继续读取同一前缀，字节不受影响。
 - 每个通话一把 `RLock`；不同通话的上传线程、下载线程、归档线程互不阻塞
@@ -164,6 +173,11 @@ PCM 采样位置 = granule_position - pre_skip
   - 扫到完整 EOS 且头齐全 → 补判 `completed` 并生成归档；
   - 否则按 `process_restart` 中止，用已校验前缀 + EOS 生成 `archive.ogg`。
 - 已终态但 `archive.ogg` 缺失的，按 meta 中的切点重建。
+- 旧版本写出的中止归档若在旧规则下切在了跨页包中间（`meta.json` 中无
+  `archive_rule: 2`），启动时会用同一套扫描器重新推导“最后一个完整包”切点并原子重建，
+  一次修复后写入 `archive_rule: 2`，之后重启不再重扫。修复过程中 `raw.ogg` 与
+  `abort_offset` 均不改动；`archive_bytes / archive_sha256` 始终描述磁盘上的最终文件，
+  因此修复中途强停再启动仍自洽。
 - 集成测试以 `SIGKILL` 强杀子进程后用同一数据目录重启验证：状态变为
   `aborted/process_restart`，时长恢复，下载归档经 ffmpeg 解码采样数精确吻合。
 
@@ -204,13 +218,15 @@ PCM 采样位置 = granule_position - pre_skip
   "head_seen": true, "tags_seen": true, "eos_seen": false,
   "page_count": 3, "last_seq": 2,
   "raw_bytes": 15633, "valid_offset": 4870,
+  "last_page_offset": 4843, "last_page_seq": 2,
+  "last_page_segments_kept": 1, "last_page_segments_total": 2,
   "checkpoint_granule": 48000,
   "duration_seconds": 0.994, "duration_ms": 994,
   "abort_reason": "bad_page_crc",
   "abort_message": "CRC mismatch at page offset 4870: ...",
   "abort_offset": 4870, "bad_offset": 4870,
   "bad_page": {"stored_crc": "0x...", "calculated_crc": "0x...", "seq": 3, "serial": "0x..."},
-  "archive_bytes": 4897, "archive_sha256": "..."
+  "archive_bytes": 4897, "archive_sha256": "...", "archive_rule": 2
 }
 ```
 
@@ -248,6 +264,7 @@ scripts/
 tests/
   test_core.py            # 解析器/逐字节喂入/每个页切点归档 + ffmpeg 解码核对
   test_integration.py     # HTTP 全链路、四类坏页、拒收、Range、并发、SIGKILL 重启
+  test_partial_packets.py # 跨页包残片切点、快照不变性、旧归档修复
   test_stress_memory.py   # 200MB/12h 合成流的内存有界性压测
 Dockerfile
 docker-compose.yml
@@ -261,6 +278,8 @@ docker-compose.yml
 python3 tests/test_core.py /path/to/test.ogg
 # HTTP 集成（含子进程 SIGKILL 重启）
 python3 tests/test_integration.py /path/to/test.ogg
+# 跨页包 / 残片切点 / 旧归档修复回归（无需 ffmpeg 或夹具）
+python3 tests/test_partial_packets.py
 # 内存压测
 python3 tests/test_stress_memory.py 200
 # 前端可用 node --check web/app.js 做语法检查；
@@ -278,8 +297,10 @@ ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=3" \
 
 ## 设计取舍说明
 
-- 校验/归档的原子单位是 **Ogg 页**；真实 Opus 复用流的页都在包边界结束，因此
-  “最后一个完整包”与“最后一个完整页”一致，时长直接采用该页 granule 并按规范扣 pre-skip。
-  对极端的跨页未完成包，解析器仍维护跨页包扫描与 `granule=-1` 保护，切点取最后完整页。
+- 校验/归档的原子单位是 **完整 Ogg 包**。解析器逐页校验 CRC/序号/序列号，同时跟踪
+  跨页包的 lacing 拼装；只有当页内出现完整包时才推进切点。真实 Opus 复用流的页通常
+  在包边界结束，此时切点就是页边界；对跨页未完成包，切点落在该页内最后一个完整包处，
+  残片不进入试听/下载/归档，待包补齐后自动前移。时长采用最后一个完整包所在页的
+  granule 并按规范扣 pre-skip（整页被未完成包占满、granule=-1 时跳过）。
 - 不引入数据库/第三方框架：状态就是每通话一个小 JSON + 两个文件，便于容器化、审计与恢复；
   所有大数据通路（上传落盘、归档拷贝、下载）均为固定缓冲流式 I/O。

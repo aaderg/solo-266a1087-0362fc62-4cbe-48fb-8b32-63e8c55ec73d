@@ -134,10 +134,14 @@ def iter_view_range(view: dict[str, Any], start: int, end: int) -> Iterator[byte
                 yield buf
         return
 
-    # virtual: [0, cut) from raw.ogg, then the synthesized EOS page bytes
+    # virtual: [0, cut) from raw.ogg, then the rebuilt tail page holding the
+    # last complete packet, then the synthesized EOS page bytes
     cut = int(view["cut"])
+    tail: bytes = view.get("tail") or b""
     eos: bytes = view["eos"]
     raw_path = view["raw_path"]
+    tail_start = cut
+    eos_start = cut + len(tail)
     pos = start
     with open(raw_path, "rb") as f:
         while pos <= end:
@@ -151,8 +155,13 @@ def iter_view_range(view: dict[str, Any], start: int, end: int) -> Iterator[byte
                     break
                 yield buf
                 pos += len(buf)
+            elif pos < eos_start:
+                tp = pos - tail_start
+                take = min(READ_BLOCK, end + 1 - pos, len(tail) - tp)
+                yield tail[tp:tp + take]
+                pos += take
             else:
-                ep = pos - cut
+                ep = pos - eos_start
                 avail = len(eos) - ep
                 if avail <= 0:
                     break

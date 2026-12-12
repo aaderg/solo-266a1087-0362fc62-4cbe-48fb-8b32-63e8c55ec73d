@@ -36,6 +36,12 @@ from . import ogg
 
 CHUNK_COPY = 1 << 16  # 64 KiB
 
+# Bumped when the archive cut rule changes.  Rule 2 cuts at packet-complete
+# boundaries, so an archive never ends with a packet fragment that continues
+# on a later page.  Archives written under an older rule are repaired once on
+# startup, after which the rule is recorded in meta.json.
+ARCHIVE_RULE = 2
+
 STATUS_UPLOADING = "uploading"
 STATUS_COMPLETED = "completed"
 STATUS_ABORTED = "aborted"
@@ -98,11 +104,19 @@ def _initial_meta(cid: str, title: Optional[str]) -> dict[str, Any]:
         "head_seen": False,
         "tags_seen": False,
         "eos_seen": False,
-        # validation checkpoint
+        # validation checkpoint (packet-complete boundaries only)
         "page_count": 0,
         "raw_bytes": 0,
-        "valid_offset": 0,          # end offset of the last fully valid page
+        "valid_offset": 0,          # end offset of the last complete packet
         "checkpoint_granule": None,  # granule of last page completing a packet
+        # page containing the last complete packet, needed to rebuild the
+        # archive snapshot without the trailing fragment of a split packet
+        "last_page_offset": None,
+        "last_page_seq": None,
+        "last_page_segments_kept": None,
+        "last_page_segments_total": None,
+        # archive repair bookkeeping (see _rebuild_archive_checked)
+        "archive_sha256": None,
         "duration_seconds": 0.0,
         "duration_ms": 0,
         # closure
@@ -114,6 +128,7 @@ def _initial_meta(cid: str, title: Optional[str]) -> dict[str, Any]:
         "archive_bytes": None,
         "archive_sha256": None,
         "archive_eos_seq": None,
+        "archive_rule": ARCHIVE_RULE,
         "recovered": False,
         "meta_version": 1,
     }
@@ -246,9 +261,31 @@ class CallSession:
         if page.is_eos:
             m["eos_seen"] = True
 
-        m["valid_offset"] = page.end_offset
-        if page.completed_packets > 0 and page.granule >= 0:
-            m["checkpoint_granule"] = page.granule
+        # Advance the validated checkpoint only over complete packets.  A
+        # page whose last packet continues onto the next page commits no
+        # bytes for that fragment; the committed offset falls back to the
+        # end of the last complete packet inside that page.
+        if page.ends_at_boundary:
+            m["valid_offset"] = page.end_offset
+            if page.completed_packets > 0 and page.granule >= 0:
+                m["checkpoint_granule"] = page.granule
+            m["last_page_offset"] = page.offset
+            m["last_page_seq"] = page.seq
+            m["last_page_segments_kept"] = len(page.segment_table)
+            m["last_page_segments_total"] = len(page.segment_table)
+        else:
+            if page.complete_seg_count > 0:
+                # Some packets finish on this page; the page (minus the
+                # trailing fragment) becomes the new committed checkpoint.
+                m["valid_offset"] = page.committed_end
+                if page.completed_packets > 0 and page.granule >= 0:
+                    m["checkpoint_granule"] = page.granule
+                m["last_page_offset"] = page.offset
+                m["last_page_seq"] = page.seq
+                m["last_page_segments_kept"] = page.complete_seg_count
+                m["last_page_segments_total"] = len(page.segment_table)
+            # else: the whole page belongs to a packet that is still
+            # incomplete, so nothing new can be offered as validated audio.
 
         self._update_duration_locked()
         self._meta_dirty = True
@@ -269,14 +306,62 @@ class CallSession:
         last = self.meta["last_seq"]
         return (last + 1) & 0xFFFFFFFF if isinstance(last, int) else 0
 
-    def _copy_prefix_and_eos_locked(self) -> int:
-        """Create archive.ogg = raw[0:valid_offset] verbatim + synthesized EOS."""
+    def _committed_prefix_locked(self) -> tuple[int, Optional[bytes], int]:
+        """Return (prefix_len, rebuilt_tail, eos_seq) for an aborted archive.
+
+        ``prefix_len`` is where the page holding the last complete packet
+        starts; bytes before it may be copied verbatim.  That page itself is
+        either returned unchanged (``rebuilt_tail`` is ``None``) or, when it
+        ends with an incomplete packet, rebuilt without the trailing
+        fragment (lacing table and CRC recomputed).  The EOS page follows,
+        numbered after the last committed page.
+        """
         m = self.meta
         cut = int(m["valid_offset"] or 0)
+        last_off = m.get("last_page_offset")
+        kept = m.get("last_page_segments_kept")
+        total = m.get("last_page_segments_total")
+        last_seq = m.get("last_page_seq")
+        if last_off is None or kept is None or total is None \
+                or last_seq is None:
+            return cut, None, self._next_eos_seq_locked()
+        if kept >= total:
+            return cut, None, (last_seq + 1) & 0xFFFFFFFF
+        # Re-read the committed part of the page and rebuild it so the
+        # synthesized EOS can follow a valid, complete page.
+        with open(self.raw_path, "rb") as src:
+            src.seek(last_off)
+            hdr = src.read(ogg.HEADER_LEN)
+            if len(hdr) < ogg.HEADER_LEN:
+                return cut, None, (last_seq + 1) & 0xFFFFFFFF
+            nseg = hdr[26]
+            table = src.read(nseg)
+            data_len = sum(table)
+            data = src.read(data_len)
+            if len(table) < nseg or len(data) < data_len:
+                return cut, None, (last_seq + 1) & 0xFFFFFFFF
+            frame = hdr + table + data
+        page = ogg.OggPage(
+            offset=last_off, end_offset=last_off + len(frame),
+            version=frame[4], header_type=frame[5],
+            granule=struct.unpack_from("<q", frame, 6)[0],
+            serial=struct.unpack_from("<I", frame, 14)[0],
+            seq=struct.unpack_from("<I", frame, 18)[0],
+            crc_stored=struct.unpack_from("<I", frame, 22)[0],
+            crc_calc=0,
+            segment_table=table,
+            frame=frame, complete_seg_count=kept,
+            ends_at_boundary=False)
+        rebuilt = ogg.OggParser.truncate_page(page)
+        return last_off, rebuilt.frame, (last_seq + 1) & 0xFFFFFFFF
+
+    def _copy_prefix_and_eos_locked(self) -> int:
+        """Create archive.ogg = raw prefix (complete packets) + EOS page."""
+        m = self.meta
         serial = m["serial"]
         if serial is None:
             raise RuntimeError("cannot build archive without a serial")
-        eos_seq = self._next_eos_seq_locked()
+        cut, tail, eos_seq = self._committed_prefix_locked()
         eos = ogg.build_eos_page(serial, eos_seq, self._eos_granule_locked())
 
         tmp = self.archive_path.with_name("archive.ogg.tmp")
@@ -292,6 +377,10 @@ class CallSession:
                 h.update(buf)
                 total += len(buf)
                 remaining -= len(buf)
+            if tail:
+                dst.write(tail)
+                h.update(tail)
+                total += len(tail)
             dst.write(eos)
             h.update(eos)
             total += len(eos)
@@ -301,6 +390,7 @@ class CallSession:
         m["archive_bytes"] = total
         m["archive_sha256"] = h.hexdigest()
         m["archive_eos_seq"] = eos_seq
+        m["archive_rule"] = ARCHIVE_RULE
         return total
 
     def _copy_raw_as_archive_locked(self) -> int:
@@ -322,6 +412,7 @@ class CallSession:
         self.meta["archive_bytes"] = total
         self.meta["archive_sha256"] = h.hexdigest()
         self.meta["archive_eos_seq"] = self.meta["last_seq"]
+        self.meta["archive_rule"] = ARCHIVE_RULE
         return total
 
     # --------------------------------------------------------- finalization
@@ -472,6 +563,36 @@ class CallSession:
 
     # ------------------------------------------------------------ recovery
 
+    def _reset_validation_locked(self) -> None:
+        """Clear validation-derived state before re-scanning raw.ogg."""
+        for key, default in (
+            ("serial", None), ("first_seq", None), ("last_seq", None),
+            ("channels", None), ("pre_skip", None), ("input_sample_rate", None),
+            ("head_seen", False), ("tags_seen", False), ("eos_seen", False),
+            ("page_count", 0), ("valid_offset", 0),
+            ("last_page_offset", None), ("last_page_seq", None),
+            ("last_page_segments_kept", None),
+            ("last_page_segments_total", None),
+            ("checkpoint_granule", None), ("duration_seconds", 0.0),
+            ("duration_ms", 0),
+        ):
+            self.meta[key] = default
+        self.parser = ogg.OggParser()
+
+    def _scan_raw_locked(self) -> Optional[ogg.OggBadPage]:
+        """Feed raw.ogg through the validator; return the first bad page."""
+        bad: Optional[ogg.OggBadPage] = None
+        try:
+            with open(self.raw_path, "rb") as src:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    self.parser.feed(chunk, self._accept_page_locked)
+        except ogg.OggBadPage as bp:
+            bad = bp
+        return bad
+
     def recover_after_restart(self) -> None:
         """Re-scan raw.ogg and close a session left in 'uploading'."""
         with self.lock:
@@ -487,30 +608,12 @@ class CallSession:
                 return
 
             # Reset validation-derived state; the raw file is the truth.
-            for key, default in (
-                ("serial", None), ("first_seq", None), ("last_seq", None),
-                ("channels", None), ("pre_skip", None), ("input_sample_rate", None),
-                ("head_seen", False), ("tags_seen", False), ("eos_seen", False),
-                ("page_count", 0), ("valid_offset", 0),
-                ("checkpoint_granule", None), ("duration_seconds", 0.0),
-                ("duration_ms", 0),
-            ):
-                m[key] = default
+            self._reset_validation_locked()
             m["recovered"] = True
-            self.parser = ogg.OggParser()
 
             size = self.raw_path.stat().st_size
             m["raw_bytes"] = size
-            bad: Optional[ogg.OggBadPage] = None
-            try:
-                with open(self.raw_path, "rb") as src:
-                    while True:
-                        chunk = src.read(1 << 20)
-                        if not chunk:
-                            break
-                        self.parser.feed(chunk, self._accept_page_locked)
-            except ogg.OggBadPage as bp:
-                bad = bp
+            bad = self._scan_raw_locked()
 
             if bad is not None:
                 self._finalize_bad_page_locked(bad)
@@ -545,8 +648,115 @@ class CallSession:
             self._copy_prefix_and_eos_locked()
             self.write_meta_locked()
 
+    def _repair_completed_archive_locked(self) -> None:
+        """Re-scan a completed call if raw.ogg and archive.ogg disagree."""
+        if not self.raw_path.exists() or not self.archive_path.exists():
+            return
+        if self.meta.get("archive_rule") == ARCHIVE_RULE:
+            return
+        raw_size = self.raw_path.stat().st_size
+        if self.archive_path.stat().st_size == raw_size and \
+                self.meta.get("archive_bytes") == raw_size:
+            # A completed archive is a verbatim copy of raw.ogg, so any cut
+            # rule yields the same file.  Record the current rule so later
+            # starts skip the check entirely.
+            self.meta["archive_rule"] = ARCHIVE_RULE
+            self.write_meta_locked()
+            return
+        # Archive does not mirror the raw upload: rebuild the authoritative
+        # state from raw.ogg and close it again.
+        self._reset_validation_locked()
+        bad = self._scan_raw_locked()
+        if bad is not None:
+            self._finalize_bad_page_locked(bad)
+            return
+        if self.meta["eos_seen"] and self._headers_complete_locked():
+            self._copy_raw_as_archive_locked()
+            self.write_meta_locked()
+            return
+        if not self._headers_complete_locked():
+            return
+        self.meta["status"] = STATUS_ABORTED
+        self.meta["abort_reason"] = REASON_PROCESS_RESTART
+        self.meta["abort_reason_label"] = ALL_REASON_LABELS[REASON_PROCESS_RESTART]
+        self.meta["abort_message"] = ALL_REASON_LABELS[REASON_PROCESS_RESTART]
+        self.meta["abort_offset"] = raw_size
+        self.meta["finished_at"] = utc_now_iso()
+        self._update_duration_locked()
+        self._copy_prefix_and_eos_locked()
+        self.write_meta_locked()
+
+    def _archive_file_sha_locked(self) -> Optional[str]:
+        if not self.archive_path.exists():
+            return None
+        h = hashlib.sha256()
+        with open(self.archive_path, "rb") as f:
+            while True:
+                buf = f.read(CHUNK_COPY)
+                if not buf:
+                    break
+                h.update(buf)
+        return h.hexdigest()
+
+    def _expected_archive_sha_locked(self, cut: int, tail: Optional[bytes],
+                                     eos: bytes) -> str:
+        h = hashlib.sha256()
+        with open(self.raw_path, "rb") as src:
+            remaining = cut
+            while remaining > 0:
+                buf = src.read(min(CHUNK_COPY, remaining))
+                if not buf:
+                    break
+                h.update(buf)
+                remaining -= len(buf)
+        if tail:
+            h.update(tail)
+        h.update(eos)
+        return h.hexdigest()
+
+    def _repair_aborted_archive_locked(self) -> None:
+        """Rebuild an aborted archive that still contains a packet fragment.
+
+        Old archives were cut at the end of the last validated page, which
+        can end in the middle of a packet that continues on the next page.
+        Re-derive the packet-complete checkpoint from raw.ogg and rebuild
+        archive.ogg atomically when it does not match.  Archive size and
+        SHA-256 in meta.json always describe the resulting file, so a hard
+        stop during repair stays consistent on the next start.
+        """
+        m = self.meta
+        if m["status"] != STATUS_ABORTED or not self.raw_path.exists() \
+                or m["serial"] is None:
+            return
+        # Archives already written under the current cut rule are consistent;
+        # avoid re-scanning long recordings on every startup.
+        if m.get("archive_rule") == ARCHIVE_RULE and self.archive_path.exists():
+            return
+        self._reset_validation_locked()
+        bad = self._scan_raw_locked()
+        if bad is not None:
+            self.meta["bad_offset"] = bad.offset
+        if not self._headers_complete_locked():
+            return
+        self._update_duration_locked()
+        cut, tail, eos_seq = self._committed_prefix_locked()
+        eos = ogg.build_eos_page(m["serial"], eos_seq, self._eos_granule_locked())
+        expected_bytes = cut + len(tail or b"") + len(eos)
+        expected_sha = self._expected_archive_sha_locked(cut, tail, eos)
+        current_sha = self._archive_file_sha_locked()
+        if current_sha != expected_sha:
+            self._copy_prefix_and_eos_locked()
+        else:
+            # The file is already correct; only refresh bookkeeping so a
+            # repeated restart is a no-op.
+            m["archive_bytes"] = expected_bytes
+            m["archive_sha256"] = expected_sha
+            m["archive_eos_seq"] = eos_seq
+            m["archive_rule"] = ARCHIVE_RULE
+        self.write_meta_locked()
+
     def _ensure_archive_locked(self) -> None:
-        """Rebuild a missing archive for an already-terminal session."""
+        """Rebuild a missing or stale archive for a terminal session."""
         m = self.meta
         tmp = self.archive_path.with_name("archive.ogg.tmp")
         if tmp.exists():
@@ -554,15 +764,19 @@ class CallSession:
                 tmp.unlink()
             except OSError:
                 pass
-        if self.archive_path.exists():
+        if m["status"] == STATUS_COMPLETED:
+            if not self.archive_path.exists():
+                if self.raw_path.exists():
+                    self._copy_raw_as_archive_locked()
+                    self.write_meta_locked()
+            else:
+                self._repair_completed_archive_locked()
             return
-        if m["status"] == STATUS_COMPLETED and self.raw_path.exists():
-            self._copy_raw_as_archive_locked()
-            self.write_meta_locked()
-        elif m["status"] == STATUS_ABORTED and m["head_seen"] and m["tags_seen"] \
-                and m["serial"] is not None and self.raw_path.exists():
-            self._copy_prefix_and_eos_locked()
-            self.write_meta_locked()
+        if m["status"] == STATUS_ABORTED:
+            if not m["head_seen"] or not m["tags_seen"] \
+                    or m["serial"] is None or not self.raw_path.exists():
+                return
+            self._repair_aborted_archive_locked()
 
     # -------------------------------------------------------- audio view
 
@@ -581,16 +795,21 @@ class CallSession:
             if m["status"] == STATUS_UPLOADING:
                 if not m["head_seen"] or m["serial"] is None:
                     return {"available": False, "reason": "headers_not_ready", "meta": dict(m)}
-                cut = int(m["valid_offset"] or 0)
+                cut, tail, eos_seq = self._committed_prefix_locked()
                 eos = ogg.build_eos_page(
-                    m["serial"], self._next_eos_seq_locked(), self._eos_granule_locked())
+                    m["serial"], eos_seq, self._eos_granule_locked())
+                # The view is [0, cut) verbatim, then the rebuilt tail page
+                # (the committed part of the page holding the last complete
+                # packet) and finally the synthesized EOS page.
+                tail_bytes = tail or b""
                 return {
                     "available": True,
                     "kind": "virtual",
                     "raw_path": str(self.raw_path),
                     "cut": cut,
+                    "tail": tail_bytes,
                     "eos": eos,
-                    "total": cut + len(eos),
+                    "total": cut + len(tail_bytes) + len(eos),
                     "partial": True,
                     "duration_seconds": m["duration_seconds"],
                     "meta": json.loads(json.dumps(m, ensure_ascii=False)),

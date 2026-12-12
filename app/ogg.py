@@ -139,6 +139,14 @@ class OggPage:
     packets: list[tuple[bytes, int]] = field(default_factory=list)
     # (prefix up to 16 bytes, total packet length) for packets completing here
     completed_packets: int = 0
+    # Number of lacing segments that belong to complete packets on this
+    # page.  Smaller than ``len(segment_table)`` when the final packet
+    # continues onto the next page.
+    complete_seg_count: int = 0
+    # Absolute stream offset just past the last packet that completes on
+    # this page (equal to ``offset`` when no packet completes here).
+    committed_end: int = 0
+    # True when the last packet on this page ends exactly at the page end.
     ends_at_boundary: bool = True
 
     @property
@@ -297,7 +305,11 @@ class OggParser:
         """Walk lacing values and report packets completing on this page.
 
         Only the first 16 bytes of each packet are retained (enough for the
-        OpusHead/OpusTags magic and fixed header fields).
+        OpusHead/OpusTags magic and fixed header fields).  A final lacing
+        value of 255 means the packet continues on the following page; the
+        page is then ``truncated`` to the last byte belonging to a complete
+        packet so callers never treat an incomplete packet as validated
+        audio.
         """
         frame = page.frame
         data_off = HEADER_LEN + len(page.segment_table)
@@ -305,7 +317,11 @@ class OggParser:
         prefix = self._pkt_prefix
         plen = self._pkt_len
 
-        for lv in page.segment_table:
+        # Number of segments belonging to packets that complete here, and
+        # the absolute offset just past the last such packet.
+        complete_segs = 0
+        committed_end = page.offset
+        for idx, lv in enumerate(page.segment_table):
             seg = frame[dpos:dpos + lv]
             dpos += lv
             plen += lv
@@ -319,9 +335,69 @@ class OggParser:
                 page.completed_packets += 1
                 prefix.clear()
                 plen = 0
+                complete_segs = idx + 1
+                committed_end = page.offset + dpos
 
         self._pkt_prefix = prefix
         self._pkt_len = plen
+
+        ends_at_boundary = plen == 0
+        if ends_at_boundary:
+            # Nothing dangles: the whole page is committed (this also covers
+            # an empty page, e.g. the synthesized EOS page).
+            committed_end = page.offset + len(frame)
+
+        page.complete_seg_count = complete_segs
+        page.committed_end = committed_end
+        page.ends_at_boundary = ends_at_boundary
+
+    @staticmethod
+    def truncate_page(page: OggPage) -> OggPage:
+        """Rebuild ``page`` ending at its last complete packet.
+
+        Returns a new page whose bytes stop at the last packet that is
+        fully contained in ``page``.  When the page already ends on a
+        packet boundary it is returned unchanged; when no packet completes
+        on the page the result is empty (``offset == end_offset``).
+
+        The rebuilt page needs a shortened segment table (and therefore a
+        shorter header), so it is re-framed and the CRC recomputed.  The
+        original raw bytes of the page remain untouched in ``raw.ogg``.
+        """
+        nseg = page.complete_seg_count
+        if page.ends_at_boundary:
+            return page
+        orig_data_off = HEADER_LEN + len(page.segment_table)
+        keep_data = sum(page.segment_table[:nseg])
+        if nseg == 0:
+            return OggPage(
+                offset=page.offset, end_offset=page.offset,
+                version=page.version, header_type=page.header_type,
+                granule=page.granule, serial=page.serial, seq=page.seq,
+                crc_stored=page.crc_stored, crc_calc=page.crc_calc,
+                segment_table=b"", frame=b"", packets=[],
+                completed_packets=0, committed_end=page.committed_end,
+                ends_at_boundary=True)
+        header = bytearray(page.frame[:HEADER_LEN])
+        header[26] = nseg
+        frame = bytes(header) + page.segment_table[:nseg] \
+            + page.frame[orig_data_off:orig_data_off + keep_data]
+        frame = bytearray(frame)
+        struct.pack_into("<I", frame, 22, 0)
+        struct.pack_into("<I", frame, 22, ogg_crc(frame))
+        frame = bytes(frame)
+        end = page.offset + len(frame)
+        return OggPage(
+            offset=page.offset, end_offset=end,
+            version=page.version, header_type=page.header_type,
+            granule=page.granule, serial=page.serial, seq=page.seq,
+            crc_stored=struct.unpack_from("<I", frame, 22)[0],
+            crc_calc=struct.unpack_from("<I", frame, 22)[0],
+            segment_table=page.segment_table[:nseg],
+            frame=frame, packets=list(page.packets),
+            completed_packets=page.completed_packets,
+            complete_seg_count=nseg, committed_end=end,
+            ends_at_boundary=True)
 
 
 # ---------------------------------------------------------------------------
